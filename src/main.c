@@ -26,6 +26,7 @@ int main(int argc, char **argv) {
     int show_upg = 0;
     int show_inst = 0;
     int show_hist = 0;
+    int show_warn = 0;
     int n = DEFAULT_N;
 
     if (argc > 1 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
@@ -50,9 +51,12 @@ int main(int argc, char **argv) {
     } else if (argi < argc && (strcmp(argv[argi], "--show-hist") == 0 || strcmp(argv[argi], "-s") == 0)) {
         show_hist = 1;
         argi++;
+    } else if (argi < argc && (strcmp(argv[argi], "--show-warnings") == 0 || strcmp(argv[argi], "-w") == 0)) {
+        show_warn = 1;
+        argi++;
     }
 
-    if (!show_inst && !show_cmds && !show_upg && !show_hist) {
+    if (!show_inst && !show_cmds && !show_upg && !show_hist && !show_warn) {
         print_usage_error();
         return 1;
     }
@@ -77,6 +81,8 @@ int main(int argc, char **argv) {
         show_installed(n);
     } else if (show_hist) {
         show_history(n);
+    } else if (show_warn) {
+        show_warnings(n);
     }
 
     free_all_regexes();

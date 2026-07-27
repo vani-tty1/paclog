@@ -71,6 +71,7 @@ void show_installed(int n);
 void show_sync_commands(int n);
 void show_upgraded(int n);
 void show_history(int n);
+void show_warnings(int n);
 void print_version(void);
 void print_help(void);
 void print_usage_error(void);

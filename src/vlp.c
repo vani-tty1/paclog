@@ -20,6 +20,7 @@
 
 #include "config.h"
 #include <stdio.h>
+#include <sys/wait.h>
 #include "vlp.h"
 
 static const char *PKG_RE_PATTERN = "^(\\[[^]]*\\][ \t]*)+(installed|removed) ([^ ]+) .*$";
@@ -32,9 +33,12 @@ static const char *CMD_ANY_RE_PATTERN = "(\\[[^]]*\\][ \t]*)+Running '(pacman[^'
 static const char *TX_START_RE_PATTERN = "^\\[([^]]*)\\][ \t]*\\[ALPM\\] transaction started";
 // installed/removed/upgraded/downgraded/reinstalled, with version detail.
 static const char *HIST_PKG_RE_PATTERN = "^(\\[[^]]*\\][ \t]*)+(installed|removed|upgraded|downgraded|reinstalled) ([^ ]+) \\(([^)]*)\\).*$";
+// e.g. "[ALPM] warning: /etc/foo.conf installed as /etc/foo.conf.pacnew"
+static const char *WARNING_RE_PATTERN = "^(\\[[^]]*\\][ \t]*)+warning: (.*)$";
 
 static regex_t pkg_re, upgrade_re;
 static regex_t cmd_any_re, tx_start_re, hist_pkg_re;
+static regex_t warning_re;
 
 static void strlist_init(StrList *sl) {
     sl->items = NULL;
@@ -196,6 +200,10 @@ static int line_is_any_command(const char *line) {
     return strstr(line, "[PACMAN] Running 'pacman") != NULL;
 }
 
+static int line_is_warning(const char *line) {
+    return strstr(line, "] warning:") != NULL;
+}
+
 static void filter_lines(StrList *in, line_pred pred, PtrList *out) {
     size_t i;
     ptrlist_init(out);
@@ -231,6 +239,7 @@ void compile_all_regexes(void) {
     compile_regex(&cmd_any_re, CMD_ANY_RE_PATTERN);
     compile_regex(&tx_start_re, TX_START_RE_PATTERN);
     compile_regex(&hist_pkg_re, HIST_PKG_RE_PATTERN);
+    compile_regex(&warning_re, WARNING_RE_PATTERN);
 }
 
 void free_all_regexes(void) {
@@ -239,6 +248,7 @@ void free_all_regexes(void) {
     regfree(&cmd_any_re);
     regfree(&tx_start_re);
     regfree(&hist_pkg_re);
+    regfree(&warning_re);
 }
 
 static char *extract_group(const char *line, regmatch_t *matches, int idx) {
@@ -600,6 +610,56 @@ void show_history(int n) {
     strlist_free(&all);
 }
 
+// Shell out to pacdiff so the user can merge/discard the .pacnew and
+// .pacsave files that these warnings are almost always about. Once
+// resolved, they won't show up as warnings again.
+static void run_pacdiff(void) {
+    int rc;
+
+    if (access("/usr/bin/pacdiff", X_OK) != 0 && access("/usr/local/bin/pacdiff", X_OK) != 0) {
+        fprintf(stderr, "vlp: pacdiff not found, install pacman-contrib to resolve these warnings\n");
+        return;
+    }
+
+    printf("\nRunning pacdiff to resolve outstanding .pacnew/.pacsave files...\n\n");
+    fflush(stdout);
+
+    rc = system("pacdiff");
+    if (rc == -1) {
+        fprintf(stderr, "vlp: failed to run pacdiff\n");
+    } else if (WIFEXITED(rc) && WEXITSTATUS(rc) != 0) {
+        fprintf(stderr, "vlp: pacdiff exited with status %d\n", WEXITSTATUS(rc));
+    } else if (WIFSIGNALED(rc)) {
+        fprintf(stderr, "vlp: pacdiff was killed by signal %d\n", WTERMSIG(rc));
+    }
+}
+
+void show_warnings(int n) {
+    StrList all;
+    PtrList matched;
+    char **window;
+    size_t window_count;
+    size_t i;
+
+    strlist_init(&all);
+    iter_log_lines(&all);
+
+    filter_lines(&all, line_is_warning, &matched);
+    ptrlist_last_n(&matched, n, &window, &window_count);
+
+    if (window_count == 0) {
+        printf("No warnings found in the log.\n");
+    } else {
+        for (i = 0; i < window_count; i++) {
+            printf("%s\n", window[i]);
+        }
+        run_pacdiff();
+    }
+
+    ptrlist_free(&matched);
+    strlist_free(&all);
+}
+
 void print_version(void) {
     printf("%s %s\n\n", PROJECT_NAME, PACKAGE_VERSION);
     printf("Copyright (C) 2026 Giovanni.\n");
@@ -610,20 +670,22 @@ void print_version(void) {
 }
 
 void print_usage_error(void) {
-    fprintf(stderr, "Usage: %s {-i|--installed | -c|--show-commands | -u|--upgraded | -s|--show-hist} [n]\n", PROJECT_NAME);
+    fprintf(stderr, "Usage: %s {-i|--installed | -c|--show-commands | -u|--upgraded | -s|--show-hist | -w|--show-warnings} [n]\n", PROJECT_NAME);
     fprintf(stderr, "Try '%s --help' for more information.\n", PROJECT_NAME);
 }
 
 void print_help(void) {
-    printf("Show recently installed packages, sync commands, upgrades, or\n");
-    printf("transaction history from pacman.log. One mode flag is required.\n\n");
-    printf("Usage: %s {-i|-c|-u|-s} [n]\n\n", PROJECT_NAME);
-    printf("   n                        for -i/-c/-u: number of matching log lines to consider (default: %d)\n", DEFAULT_N);
+    printf("Show recently installed packages, sync commands, upgrades,\n");
+    printf("transaction history, or warnings from pacman.log. One mode flag is required.\n\n");
+    printf("Usage: %s {-i|-c|-u|-s|-w} [n]\n\n", PROJECT_NAME);
+    printf("   n                        for -i/-c/-u/-w: number of matching log lines to consider (default: %d)\n", DEFAULT_N);
     printf("                            for -s: number of most recent transactions to show (default: %d)\n", DEFAULT_N);
     printf("  -i, --installed           show packages currently installed according to the log\n");
     printf("  -c, --show-commands       show the last n user-initiated pacman commands\n");
     printf("  -u, --upgraded            show the last n package upgrades\n");
     printf("  -s, --show-hist           show the last n transactions, packages grouped by transaction\n");
+    printf("  -w, --show-warnings       show the last n [ALPM] warnings (e.g. .pacnew/.pacsave files),\n");
+    printf("                            then automatically run pacdiff to resolve them\n");
     printf("  -h, --help                display this help and exit\n");
     printf("  -v, --version             output version information and exit\n");
 }
